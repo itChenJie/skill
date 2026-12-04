@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.env
+
+# Ignore imported/exported trading records and generated evidence by default.
+data/input/*
+!data/input/.gitkeep
+data/cache/*
+!data/cache/.gitkeep
+data/output/*
+!data/output/.gitkeep
+!data/output/reports/
+data/output/reports/*
+!data/output/reports/.gitkeep
+
+# Server review batches contain account/trade facts and recovery state.
+data/output/batches/

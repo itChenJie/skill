@@ -1,0 +1,88 @@
+timezone: Asia/Shanghai
+
+review:
+  # 新批次必须由 Skill 对话或 --scope-json 明确提供时间范围。
+  # null 表示尚未确认，不会隐式选择“全部历史”。
+  time_range: null
+  account_id: null
+  symbol: null
+  direction: null
+  opened_start_time: null
+  opened_end_time: null
+  closed_start_time: null
+  closed_end_time: null
+  limit: null
+  page_size: 50
+
+market_api:
+  base_url: "${TRADING_MONITOR_BASE_URL:http://127.0.0.1:8089}"
+  klines_path: /market/klines
+  trade_context_path: /market/trade-context
+  timeout_seconds: 60
+  batch_size: 8
+  max_retries: 2
+  retry_backoff_seconds: 0.5
+  auth:
+    header: X-API-Token
+    token_env: TRADING_MONITOR_API_TOKEN
+  request:
+    platform_param: platform
+    symbol_param: symbol
+    interval_param: interval
+    start_param: startTime
+    end_param: endTime
+    time_unit: ms
+  response:
+    envelope_code_path: code
+    envelope_message_path: message
+    klines_path: data.klines
+    context_trades_path: data.trades
+    fields:
+      open_time: openTime
+      close_time: closeTime
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      trade_count: tradeCount
+      taker_buy_volume: takerBuyVolume
+      taker_sell_volume: takerSellVolume
+      closed: closed
+      ema20: ema20
+      ema120: ema120
+      ema20_slope_pct_4: ema20SlopePct4
+      ema120_slope_pct_8: ema120SlopePct8
+      ema_gap_pct: emaGapPct
+      close_to_ema20_pct: closeToEma20Pct
+      body: body
+      range: range
+      upper_wick: upperWick
+      lower_wick: lowerWick
+      body_ratio: bodyRatio
+      upper_wick_ratio: upperWickRatio
+      lower_wick_ratio: lowerWickRatio
+      bullish_engulfing: bullishEngulfing
+      bearish_engulfing: bearishEngulfing
+      inside_bar: insideBar
+      long_lower_wick: longLowerWick
+      long_upper_wick: longUpperWick
+
+intervals:
+  primary: 15m
+  context:
+    - 30m
+    - 1h
+    - 4h
+
+lookback_15m: 500
+post_exit_15m: 40
+context_lookback_days: 30
+pre_entry_series_bars: 120
+during_max_bars: 1000
+
+benchmark_symbols: []
+
+quote_assets:
+  - USDT
+  - USDC
