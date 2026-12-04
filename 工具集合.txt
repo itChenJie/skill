@@ -1,0 +1,18 @@
+Plannotator https://plannotator.ai/
+    让Claude code生成的计划文件在浏览器中打开，方便修改和审批
+
+claude-trading-skills https://github.com/tradermonty/claude-trading-skills
+    日本开发整理的股票分析skill
+
+mattpocock https://github.com/mattpocock/skills
+    mattpocock的skills集合
+
+ECC https://github.com/affaan-m/ECC
+
+Lark CLI（飞书） https://github.com/larksuite/cli?utm_source=chatgpt.com
+    飞书CLI 对飞书功能进行操作
+
+diagram-design https://github.com/cathrynlavery/diagram-design
+    用自然语言告诉 Claude Code “画什么图”，它负责选择图类型、生成 HTML + SVG 文件。
+    目前仓库已经扩展到 39 种图类型，包括架构图、流程图、时序图、状态机、ER 图、泳道图、数据流、部署图、数据库 Schema、依赖图等。
+    生成结果是自包含 HTML + SVG，不需要 Mermaid、Figma 或额外前端工程。

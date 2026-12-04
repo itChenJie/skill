@@ -613,14 +613,18 @@ def next_commands(batch_id: str, batch_dir: Path, timezone_name: str) -> list[st
     normalized = shlex.quote(str(batch_dir / "trades.normalized.csv"))
     cache = shlex.quote(str(batch_dir / "cache"))
     evidence = shlex.quote(str(batch_dir / "evidence"))
+    research = shlex.quote(str(batch_dir / "research"))
     batch = shlex.quote(batch_id)
     return [
         f"python scripts/parse_trades.py --input {trades} --output {normalized} "
         f"--timezone {shlex.quote(timezone_name)}",
+        f"python scripts/research_plan.py --trades {normalized} --config config.yaml "
+        f"--output-dir {research}",
         f"python scripts/fetch_klines.py --trades {normalized} --config config.yaml "
         f"--output-dir {cache}",
         f"python scripts/generate_report.py --trades {normalized} --cache-dir {cache} "
         f"--output-dir {evidence}",
+        f"python scripts/batch_status.py --batch-id {batch}",
         f"python scripts/review_batch.py publish --batch-id {batch} --all",
         f"python scripts/review_batch.py summary --batch-id {batch}",
     ]

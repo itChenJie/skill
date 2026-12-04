@@ -1,6 +1,6 @@
 # AI Trade Review
 
-一个面向 Claude Code 的加密货币交易复盘 Skill。默认从 `trading-monitor` 拉取固定的 Skill 复盘批次和 14 列原始导出，再获取已落 MySQL 的历史 K 线、EMA/形态指标和事件窗口证据；Claude Code 负责 WebSearch、决策评价与 Markdown 报告，最后逐笔回写 AI 结果、失败原因和批次总结。仍保留 CSV/XLSX 手动导入流程。
+一个面向 Claude Code 的交易复盘 Skill，支持加密资产、股票/ETF 及其代币化标的。默认从 `trading-monitor` 拉取固定的 Skill 复盘批次和 14 列原始导出，再获取已落 MySQL 的历史 K 线、EMA/形态指标和事件窗口证据；Claude Code 先识别实际资产身份并复用批次级 WebSearch 研究，再基于精简证据摘要完成决策评价与 Markdown 报告，最后逐笔回写 AI 结果、失败原因和批次总结。仍保留 CSV/XLSX 手动导入流程。
 
 ## 1. 环境、权限与架构
 
@@ -19,8 +19,10 @@ POST /skill/review-batches（或 --resume-batch）
   -> 拉取全部 review 分页 + 原样保存 14 列 trades.csv
   -> parse_trades.py
   -> fetch_klines.py -> /market/trade-context -> MySQL/必要的 Binance 缺口回源
-  -> generate_report.py -> evidence/<trade_id>.json
-  -> Claude Code WebSearch + 逐笔 reports/<trade_id>.md + summary.md
+  -> generate_report.py -> evidence/<trade_id>.json + evidence/digests/<trade_id>.md
+  -> research_plan.py -> 共享 market/asset 研究任务与资产身份 profile
+  -> Claude Code 按任务复用 WebSearch + 基于 digest 写 reports/<trade_id>.md
+  -> batch_status.py -> status.md + report_conclusions.md -> summary.md
   -> review_batch.py publish / failure / summary 回写
 ```
 
@@ -145,10 +147,18 @@ python scripts/review_batch.py prepare --config config.yaml \
 data/output/batches/<batchId>/
 ├── batch.json
 ├── trades.csv
-├── cache/
-├── evidence/
-├── reports/
 ├── trades.normalized.csv   # parse_trades.py 后生成
+├── cache/                  # manifest checkpoint + market JSON
+├── evidence/
+│   ├── <trade_id>.json     # 完整证据，审计/上传用
+│   └── digests/<trade_id>.md
+├── research/
+│   ├── plan.json / plan.md
+│   ├── assets/<SYMBOL>.md
+│   └── tasks/<task_id>.md
+├── reports/
+├── status.json / status.md
+├── report_conclusions.md
 └── summary.md
 ```
 
@@ -166,7 +176,7 @@ python scripts/review_batch.py prepare --resume-batch <batchId>
 
 如果本地 `batch.json` 存在，恢复时优先使用其中的 runKey、batch 和映射，不再 POST 创建或 GET 批次详情，而是重新逐页拉取完整 review 列表。`--resume-batch` 用于恢复固定批次，不需要重新提供时间范围。`--new-run` 仅用于明确放弃未完成的 pending runKey，并需要新的已确认时间范围（通常通过 `--scope-json` 传入）。
 
-### 4.2 解析、拉行情、合并证据
+### 4.2 解析、拉行情、生成证据与研究计划
 
 使用 `prepare` 打印的实际路径，或替换下面的 `<batchId>`：
 
@@ -185,15 +195,57 @@ python scripts/generate_report.py \
   --trades data/output/batches/<batchId>/trades.normalized.csv \
   --cache-dir data/output/batches/<batchId>/cache \
   --output-dir data/output/batches/<batchId>/evidence
+
+python scripts/research_plan.py \
+  --trades data/output/batches/<batchId>/trades.normalized.csv \
+  --config config.yaml \
+  --output-dir data/output/batches/<batchId>/research
 ```
 
-随后按 `SKILL.md`、`prompts/trade_review.md`、`references/technical_rules.md`、`references/market_research.md` 和 `references/report_template.md` 做 WebSearch 并逐笔生成：
+行情缓存只有在请求参数一致、响应 SHA-256 校验通过且 post-exit/高周期收尾窗口完整时才复用。最近平仓、配置变化、文件被修改或上次未完成的交易会重新请求；中断后重跑同一命令即可从 manifest checkpoint 继续。需要强制绕过本地缓存时，为 `fetch_klines.py` 加 `--refresh`。行情请求存在 `error` 时命令返回非零；`validation_failed` 是交易行校验失败，不与网络错误混为一谈。
+
+`generate_report.py` 同时生成完整 evidence 和 `evidence/digests/<trade_id>.md`。写报告时先读 digest；它保留全部数据质量警告、开平仓快照、近期 K 线、持仓极值和省略数量，但不会把数百 KB 的完整 JSON 送入模型。需要查看被省略的窗口时：
+
+```bash
+python scripts/evidence_digest.py \
+  --evidence data/output/batches/<batchId>/evidence/<trade_id>.json \
+  --interval 15m --window during --last 30
+
+python scripts/evidence_digest.py \
+  --evidence data/output/batches/<batchId>/evidence/<trade_id>.json \
+  --interval 15m --window preEntry --all
+```
+
+`--window` 支持 `preEntry`、`during`、`postExit`、`entrySnapshot`、`exitSnapshot`；`--all` 输出该窗口全部 K 线，`--last N` 只看最后 N 根。完整 JSON 不会被裁剪，仍是审计和 `publish` 上传的 evidence。
+
+研究计划按配置时区的日期生成共享的 `market:<date>` 与 `asset:<SYMBOL>:<date>` 任务，并保留每笔交易自己的开平仓 cutoff。先为每个 symbol 建立/复用 `research/assets/<SYMBOL>.md`，确认它是加密资产、股票、ETF、代币化股票/ETF 还是 `unknown`。同一任务只搜索一轮，结果写入 `research/tasks/<task_id>.md`；完成后在 frontmatter 标记 `status: complete`，重跑计划即可显示可复用状态。
+
+随后按 `SKILL.md`、`prompts/trade_review.md`、`references/technical_rules.md`、`references/market_research.md` 和 `references/report_template.md` 逐笔生成：
 
 ```text
 data/output/batches/<batchId>/reports/<trade_id>.md
 ```
 
-### 4.3 逐笔回写 AI 报告
+共享的是带发布时间和 URL 的事实，不是结论。开仓信息只能使用该笔 `open_time` 前已公开的内容；持仓和平仓后信息不得向前追溯使用。股票/ETF 研究底层公司、财报、SEC/交易所文件、公司行动、ETF 机制和行业因素，不能套用代币解锁或链上漏洞；代币化产品还要区分底层市场与代币场所风险。
+
+### 4.3 中断恢复与报告完成状态
+
+恢复已有批次时先运行：
+
+```bash
+python scripts/batch_status.py --batch-id <batchId>
+# 或：python scripts/batch_status.py --batch-dir data/output/batches/<batchId>
+```
+
+该命令读取 `batch.json`、报告、evidence 和行情 manifest，生成：
+
+- `status.json`：完整机器可读计数、逐 ID 状态和 manifest 状态；
+- `status.md`：`reports_ready`、报告缺失/为空、结论缺失/不完整、evidence 缺失和行情状态计数；
+- `report_conclusions.md`：从每份报告的 `## 6. 复盘结论` 到下一同级标题之间的摘录，不包含信息来源和前文细节。
+
+已有结论和 `### 置信度` 的报告视为 ready，恢复时不要重复生成；只补做缺失、为空、结论缺失或不完整的条目。用户明确要求重做时才重写。状态命令只写上述三个本地状态文件，不上传、不修改报告或 evidence。
+
+### 4.4 逐笔回写 AI 报告
 
 单笔发布：
 
@@ -214,7 +266,7 @@ python scripts/review_batch.py publish --batch-id <batchId> --all
 - `evidence/<trade_id>.json` 必须是 JSON object，且 `evidence.trade.trade_id` 必须与导出主键及 `batch.json` 的 `trade_id` 完全一致。
 - 如存在多个本地批次，可显式传 `--batch-id`；也可用 `--batch-dir data/output/batches/<batchId>` 直接指定目录。只有一个本地批次时可省略批次参数。
 
-### 4.4 回写失败
+### 4.5 回写失败
 
 AI 无法完成某笔复盘时，不要编造报告：
 
@@ -227,13 +279,15 @@ python scripts/review_batch.py failure \
 
 `--message` 会移除已配置 token 并截断到最多 2000 个字符。HTTP 发布失败应与“复盘失败”区分：前者修复后重试 `publish`，不要误记为交易复盘失败。
 
-### 4.5 回写批次总结
+### 4.6 回写批次总结
 
 将总结写入：
 
 ```text
 data/output/batches/<batchId>/summary.md
 ```
+
+写总结前先运行 `batch_status.py`，阅读 `status.md` 和 `report_conclusions.md`。只有结论缺失/不完整或需要核对细节时才读对应完整报告，避免总结阶段再次加载所有全文。
 
 总结必须覆盖批次中的**全部仓位**，包括失败、缺行情、平台不支持、数据校验失败和尚未完成的条目；不能只总结盈利单或成功报告。若胜率、盈亏等统计排除了某些记录，必须明确列出排除范围和原因。
 
@@ -262,9 +316,14 @@ python scripts/generate_report.py \
   --trades data/output/trades.normalized.csv \
   --cache-dir data/cache \
   --output-dir data/output/evidence
+
+python scripts/research_plan.py \
+  --trades data/output/trades.normalized.csv \
+  --config config.yaml \
+  --output-dir data/output/research
 ```
 
-手动报告放在 `data/output/reports/<trade_id>.md`，整体总结放在 `data/output/portfolio_summary.md`。没有 `batch.json` 时不存在 `reviewId` 映射，因此不能调用服务端 `publish`、`failure` 或 `summary`。
+手动报告放在 `data/output/reports/<trade_id>.md`，整体总结放在 `data/output/portfolio_summary.md`。模型起草时使用 `data/output/evidence/digests/<trade_id>.md`，需要细节时再按窗口下钻。没有 `batch.json` 时不存在 `reviewId` 映射，因此不能调用服务端 `publish`、`failure`、`summary` 或依赖 `batch.json` 的 `batch_status.py`。
 
 ## 6. K 线窗口、指标与无未来数据规则
 
@@ -275,6 +334,13 @@ python scripts/generate_report.py \
 - 事件时刻尚未收盘的 K 线不能用于当时的 EMA/形态判断。`post_exit` 只能用于离场后的结果观察。
 - EMA 和形态只由 trading-monitor 计算；本 Skill 不维护 `calculate_indicators.py`，避免两套口径漂移。
 - 历史接口只返回已收盘 K 线；请求延伸到未收盘区间时会截断并给出警告。
+- `evidence/digests/<trade_id>.md` 是模型入口，不是 evidence 替代品。摘要会显示 `omitted=N`；省略的 K 线仍完整保存在 JSON 中，通过 `evidence_digest.py` 指定窗口读取，不要为了查看局部走势整读整个文件。
+
+### 行情缓存与断点
+
+`cache/manifest.json` 记录每笔请求的 `requestHash`、响应 `responseSha256`、`fetchedAt`、`reused` 和状态，并在开始及每个 API 批次后原子更新。可复用条目必须同时满足：旧状态为 `ok`、交易请求和配置/options 的 hash 一致、响应文件 SHA-256 一致、交易已过 `closeTime + post_exit_15m + 最大高周期` 的完整收尾等待期。
+
+`pending`、`error`、`validation_failed` 或 hash/ID/symbol 校验失败的响应不会被冒充为本次可用行情；`generate_report.py` 会把拒绝原因写入 `data_quality`。旧格式 manifest 缺少新 hash 时会安全地重新请求一次。需要全部强制刷新时使用 `fetch_klines.py --refresh`。
 
 MySQL 中的 `market_kline` 以 `(platform, symbol, interval_code, open_time)` 唯一，时间列使用 UTC `datetime(3)`，不保存 bigint epoch millis；服务和行情接口仍统一使用 epoch millis，由 MyBatis TypeHandler 转换。新逻辑只写入/读取 `interval_code='15m'` 的基础 K 线；`market_kline_coverage` 也只记录 15m 成功同步区间。相同或重叠范围再次请求时，覆盖部分直接读库，只有缺口访问 Binance；先查 15m 后再查高级别可复用同一份基础数据。上市前/无成交的空区间也会被 coverage 记录，避免反复回源。
 
@@ -285,6 +351,7 @@ MySQL 中的 `market_kline` 以 `(platform, symbol, interval_code, open_time)` �
 - 当前 K 线适配器仅支持 Binance USD-M 永续合约。
 - OKX 记录会保留并标记缺少行情，然后继续基于交易事实和公开新闻复盘；不得用 Binance 同币种行情替代。
 - `benchmark_symbols` 默认为空，不再自动请求 BTCUSDT/ETHUSDT；需要额外基准时可在 YAML 配置。
+- 行情接口的 `BINANCE`/`OKEX` 平台字段和 `*USDT` 名称不能证明底层资产类型。`SKHYNIXUSDT`、`SOXLUSDT`、`SPCXUSDT` 等必须先核实是股票、ETF 还是代币化产品；无法核实则保持 `unknown`，不得强行套用加密项目叙事。底层公司/基金事件、代币场所公告和交易时段分别记录。
 - ROI 口径可能受保证金模式、仓位变化、手续费等影响；脚本不重新推导 ROI。
 - 导出文件不含手续费、资金费和完整加减仓明细时，已实现盈亏可能不是净盈亏，也无法精确还原账户风险。
 - 15m OHLCV 不能还原 K 线内部成交顺序，也不等同逐笔成交或精确 CVD。
@@ -328,7 +395,9 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-测试覆盖 CSV/XLSX ID、时间、ROI 解析，长 ID 文本和 UTF-8-SIG 兼容性；14 列原样导出；分页与 `reviewId ↔ trade_id` 映射；runKey 和断点恢复；401/403、非零业务 code、409 不重试；重复 PUT、批量发布单条失败继续并非零退出；failure 截断/脱敏；summary；evidence 交易主键校验；以及 token 不出现在异常、日志和批次状态中。所有 HTTP 测试均使用 mock，不访问真实服务。
+测试覆盖 CSV/XLSX ID、时间、ROI 解析，长 ID 文本和 UTF-8-SIG 兼容性；14 列原样导出；分页与 `reviewId ↔ trade_id` 映射；runKey 和断点恢复；401/403、非零业务 code、409 不重试；重复 PUT、批量发布单条失败继续并非零退出；failure 截断/脱敏；summary；evidence 交易主键校验；token 不出现在异常、日志和批次状态中。
+
+效率与恢复测试还覆盖：研究任务按日期/symbol 共享并保留逐笔 cutoff、资产类型初始为 `unknown`、完成任务/profile 复用；digest 保留警告/快照和省略计数并支持窗口下钻；行情第二次运行零 API 调用、`--refresh`、配置变化、缓存篡改、未成熟 post-exit、批次失败 checkpoint、pending/旧缓存/hash/ID/symbol 拒绝；批次报告与 evidence 状态分类、结论章节提取和总结摘录。所有 HTTP 测试均使用 mock，不访问真实服务。
 
 ## 10. 故障排查
 
@@ -343,3 +412,7 @@ python -m pytest
 - 第二次请求仍回源：检查 coverage 是否写入、平台/币种及 `interval_code='15m'` 是否一致；首次请求必须成功完整提交。
 - 时间偏移：确认导出时间时区，重新解析时指定 `--timezone`。
 - 新闻无法确认时间：在报告中标为未核实，不作为开仓时已知事实。
+- 不确定哪些报告还需重做：运行 `batch_status.py`，查看 `status.md` 的 `reports_missing`、`reports_empty`、`conclusion_missing` 和 `conclusion_incomplete`；不要仅凭 `reports/` 中是否存在文件判断完成。
+- 研究任务一直显示 incomplete：打开对应 `research/tasks/<task_id>.md`，补搜缺失时间窗并在确认完成后设置 `status: complete`，再重跑 `research_plan.py`。
+- 资产身份无法确认：保留 `asset_type: unknown`，在报告数据质量与置信度中说明；不要根据 ticker 猜测底层公司，也不要套用不适用的解锁/链上事件。
+- 摘要中 K 线被省略：这是正常的上下文压缩，不代表 evidence 缺数据；用 `evidence_digest.py` 指定 `--window` 和 `--all`/`--last` 读取原始完整窗口。

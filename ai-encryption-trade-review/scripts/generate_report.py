@@ -9,9 +9,19 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from trade_review_utils import json_safe, read_normalized_trades, safe_filename
+from evidence_digest import render_digest
+from market_api import load_config
+from trade_review_utils import (
+    json_safe,
+    read_normalized_trades,
+    safe_filename,
+    sha256_file,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 SCHEMA_VERSION = "2.0"
+SKILL_DIR = Path(__file__).resolve().parents[1]
 
 
 def text_value(value: object) -> str:
@@ -99,27 +109,49 @@ def build_evidence(
 
     cache_file = resolve_cache_file(cache_dir, trade_id, entry)
     cached: dict[str, Any] = {}
-    fetch_failed = bool(manifest_error) or entry.get("status") in {"error", "validation_failed"}
+    status = text_value(entry.get("status", ""))
+    fetch_failed = bool(manifest_error) or status in {
+        "error",
+        "validation_failed",
+        "pending",
+    }
+    if status == "pending" and not manifest_error:
+        append_quality(quality, "本次行情尚未获取完成，未将旧缓存作为当前行情证据")
     if fetch_failed:
-        if cache_file.is_file():
+        if status != "pending" and cache_file.is_file():
             append_quality(quality, "本次行情获取失败，未将旧缓存作为本次交易的行情证据")
-        else:
+        elif status != "pending":
             append_quality(quality, f"缺少行情证据缓存: {cache_file}")
     elif cache_file.is_file():
         try:
-            payload = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
-                cached_trade_id = text_value(
-                    payload.get("tradeId") or payload.get("trade_id", "")
+            expected_hash = text_value(entry.get("responseSha256", ""))
+            if expected_hash and sha256_file(cache_file) != expected_hash:
+                append_quality(
+                    quality,
+                    f"行情缓存响应校验失败（SHA-256 不匹配），已忽略该文件: {cache_file}",
                 )
-                if cached_trade_id != trade_id:
-                    append_quality(
-                        quality,
-                        f"行情缓存 tradeId 不匹配（期望 {trade_id}，实际 {cached_trade_id or '缺失'}），"
-                        "已忽略该文件，避免使用其他交易的行情证据",
+            else:
+                payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    cached_trade_id = text_value(
+                        payload.get("tradeId") or payload.get("trade_id", "")
                     )
-                else:
-                    cached = payload
+                    cached_symbol = text_value(payload.get("symbol", "")).upper()
+                    expected_symbol = text_value(trade.get("symbol", "")).upper()
+                    if cached_trade_id != trade_id:
+                        append_quality(
+                            quality,
+                            f"行情缓存 tradeId 不匹配（期望 {trade_id}，实际 {cached_trade_id or '缺失'}），"
+                            "已忽略该文件，避免使用其他交易的行情证据",
+                        )
+                    elif cached_symbol and expected_symbol and cached_symbol != expected_symbol:
+                        append_quality(
+                            quality,
+                            f"行情缓存 symbol 不匹配（期望 {expected_symbol}，实际 {cached_symbol}），"
+                            "已忽略该文件，避免使用其他标的的行情证据",
+                        )
+                    else:
+                        cached = payload
         except (OSError, json.JSONDecodeError) as exc:
             append_quality(quality, f"无法读取行情证据缓存 {cache_file}: {exc}")
     else:
@@ -144,7 +176,7 @@ def build_evidence(
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trades", required=True)
     parser.add_argument(
@@ -155,12 +187,16 @@ def main() -> None:
         help="Directory containing market/ and manifest.json",
     )
     parser.add_argument("--output-dir", default="data/output/evidence")
-    args = parser.parse_args()
+    parser.add_argument("--config", default=str(SKILL_DIR / "config.yaml"))
+    args = parser.parse_args(argv)
 
     trades = read_normalized_trades(args.trades)
     cache_dir = Path(args.cache_dir)
     output_dir = Path(args.output_dir)
+    digest_dir = output_dir / "digests"
     output_dir.mkdir(parents=True, exist_ok=True)
+    config = load_config(args.config)
+    primary_interval = str(config.get("intervals", {}).get("primary", "15m"))
     manifest = load_manifest(cache_dir)
 
     for _, row in trades.iterrows():
@@ -168,12 +204,16 @@ def main() -> None:
         trade_id = text_value(trade.get("trade_id", ""))
         evidence = build_evidence(trade, cache_dir, manifest.get(trade_id))
         target = output_dir / f"{safe_filename(trade_id)}.json"
-        target.write_text(
-            json.dumps(evidence, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        write_json_atomic(target, evidence)
+        digest = render_digest(
+            evidence,
+            primary_interval=primary_interval,
+            evidence_path=target,
         )
+        write_text_atomic(digest_dir / f"{safe_filename(trade_id)}.md", digest)
         print(target)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

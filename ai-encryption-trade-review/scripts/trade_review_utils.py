@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -68,6 +71,42 @@ def json_safe(value: Any) -> Any:
     except (TypeError, ValueError):
         pass
     return value
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 digest of a file's exact bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text through a temporary file and atomic replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_name = temporary.name
+            temporary.write(text)
+        Path(temporary_name).replace(path)
+    finally:
+        if temporary_name:
+            Path(temporary_name).unlink(missing_ok=True)
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    """Write stable UTF-8 JSON without exposing partially written files."""
+    text = json.dumps(json_safe(payload), ensure_ascii=False, indent=2)
+    write_text_atomic(path, text)
 
 
 def read_normalized_trades(path: str) -> pd.DataFrame:
