@@ -24,7 +24,8 @@ from trade_review_utils import (
 )
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
-CACHE_SCHEMA_VERSION = 1
+# v3: context responses include each trade's exact queryRange for chart recovery.
+CACHE_SCHEMA_VERSION = 3
 
 
 def build_options(config: dict[str, Any]) -> dict[str, Any]:

@@ -249,7 +249,7 @@ def render_digest(
             "",
             "## 完整证据与下钻",
             f"full_evidence={evidence_path if evidence_path else '<evidence_json>'}",
-            "完整 JSON 保留全部 K 线，用于审计和发布；不要为了读取省略区间而整读文件。",
+            "本地完整 JSON 保留全部 K 线，供 AI/digest/审计和下钻；发布只上传紧凑副本，不上传完整 OHLC 窗口。",
             "示例：python scripts/evidence_digest.py --evidence <full_evidence.json> "
             f"--interval {primary_interval} --window preEntry --all",
             "",

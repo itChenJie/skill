@@ -9,6 +9,7 @@ import pytest
 import review_batch
 from market_api import MarketApiAuthError, MarketApiError
 from parse_trades import normalize_trades, read_input
+from evidence_projection import CANDLE_WINDOW_FIELDS
 from review_batch import (
     DEFAULT_EXPORT_HEADERS,
     ReviewBatchClient,
@@ -18,6 +19,7 @@ from review_batch import (
     publish_one,
     truncate_error_message,
 )
+from trade_review_utils import sha256_file
 
 TOKEN = "unit-test-secret-token"
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
@@ -201,8 +203,30 @@ def write_review_files(
     evidence = {
         "schema_version": "2.0",
         "trade": {"trade_id": evidence_trade_id or trade_id, "symbol": "BTCUSDT"},
-        "market_data": {},
+        "market_data": {
+            "BTCUSDT": {
+                "15m": {
+                    "queryRange": {
+                        "startTime": 1794180000000,
+                        "endTime": 1794198000000,
+                        "source": "requested",
+                    },
+                    "warnings": ["keep-warning"],
+                    "cacheStatus": "complete",
+                    "totalDuringBars": 1,
+                    "duringTruncated": False,
+                    "entrySnapshot": {"open_time": 1794183000000, "close": 1},
+                    "exitSnapshot": {"open_time": 1794194400000, "close": 2},
+                    "entryEventCandle": {"open_time": 1794183300000, "close": 3},
+                    "exitEventCandle": {"open_time": 1794194100000, "close": 4},
+                    "preEntry": [{"open_time": 1794180000000, "close": 5}],
+                    "during": [{"open_time": 1794183600000, "close": 6}],
+                    "postExit": [{"open_time": 1794195000000, "close": 7}],
+                }
+            }
+        },
         "data_quality": [],
+        "unknown_root_field": {"keep": True},
     }
     (batch_dir / "evidence" / f"{trade_id}.json").write_text(
         json.dumps(evidence), encoding="utf-8"
@@ -506,10 +530,15 @@ def test_batch_json_never_persists_token(tmp_path: Path) -> None:
     assert "[REDACTED]" in state_text
 
 
-def test_repeated_publish_puts_same_report_and_evidence(tmp_path: Path) -> None:
+def test_repeated_publish_puts_same_compact_evidence_without_changing_local_file(
+    tmp_path: Path,
+) -> None:
     item = {"reviewId": "review-1", "trade_id": "1001", "exportPrimaryKey": "1001"}
     batch_dir = make_local_batch(tmp_path, [item])
     write_review_files(batch_dir, "1001")
+    evidence_file = batch_dir / "evidence" / "1001.json"
+    original_bytes = evidence_file.read_bytes()
+    original_hash = sha256_file(evidence_file)
     session = FakeSession(
         [FakeResponse(200, envelope()), FakeResponse(200, envelope())]
     )
@@ -525,7 +554,36 @@ def test_repeated_publish_puts_same_report_and_evidence(tmp_path: Path) -> None:
     assert session.calls[0]["json"] == session.calls[1]["json"]
     assert session.calls[0]["json"]["skillVersion"] == "ai-encryption-trade-review"
     assert session.calls[0]["json"]["promptVersion"] == "trade_review_v1"
-    assert session.calls[0]["json"]["evidence"]["trade"]["trade_id"] == "1001"
+    evidence = session.calls[0]["json"]["evidence"]
+    assert evidence["trade"]["trade_id"] == "1001"
+    assert evidence["unknown_root_field"] == {"keep": True}
+    window = evidence["market_data"]["BTCUSDT"]["15m"]
+    for field in CANDLE_WINDOW_FIELDS:
+        assert field not in window
+    assert window["queryRange"]["source"] == "requested"
+    assert window["warnings"] == ["keep-warning"]
+    assert window["cacheStatus"] == "complete"
+    assert window["totalDuringBars"] == 1
+    assert window["duringTruncated"] is False
+    assert window["windowBoundaries"]["entryEventCandle"] == {
+        "count": 1,
+        "firstOpenTime": 1794183300000,
+        "lastOpenTime": 1794183300000,
+    }
+    assert evidence["evidenceCompaction"] == {
+        "version": 1,
+        "originalEvidenceSha256": original_hash,
+        "hashAlgorithm": "sha256-file-bytes",
+    }
+    assert evidence_file.read_bytes() == original_bytes
+    assert sha256_file(evidence_file) == original_hash
+
+    local_evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+    local_window = local_evidence["market_data"]["BTCUSDT"]["15m"]
+    assert local_window["entryEventCandle"]["open_time"] == 1794183300000
+    assert local_window["exitEventCandle"]["open_time"] == 1794194100000
+    assert local_window["during"][0]["close"] == 6
+    assert "evidenceCompaction" not in local_evidence
 
 
 def test_publish_all_continues_after_one_failure_and_cli_returns_nonzero(
@@ -557,6 +615,18 @@ def test_publish_all_continues_after_one_failure_and_cli_returns_nonzero(
     assert len(session.calls) == 2
     assert session.calls[0]["url"].endswith("/review-1/ai")
     assert session.calls[1]["url"].endswith("/review-2/ai")
+    for call in session.calls:
+        uploaded_window = call["json"]["evidence"]["market_data"]["BTCUSDT"]["15m"]
+        for field in CANDLE_WINDOW_FIELDS:
+            assert field not in uploaded_window
+        assert call["json"]["evidence"]["evidenceCompaction"]["version"] == 1
+    for trade_id in ("1001", "1002"):
+        local_evidence = json.loads(
+            (batch_dir / "evidence" / f"{trade_id}.json").read_text(encoding="utf-8")
+        )
+        local_window = local_evidence["market_data"]["BTCUSDT"]["15m"]
+        assert local_window["entryEventCandle"]["open_time"] == 1794183300000
+        assert local_window["exitEventCandle"]["open_time"] == 1794194100000
     assert "Published: 1" in captured.out
     assert "failed: 1" in captured.out
     assert TOKEN not in captured.err

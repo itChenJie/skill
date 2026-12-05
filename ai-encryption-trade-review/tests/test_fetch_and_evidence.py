@@ -4,7 +4,12 @@ import json
 from pathlib import Path
 
 import pandas as pd
-from fetch_klines import fetch_trade_contexts
+from fetch_klines import (
+    build_options,
+    canonical_hash,
+    fetch_trade_contexts,
+    trade_request,
+)
 from generate_report import build_evidence, main as generate_report_main
 from market_api import MarketApiError
 from trade_review_utils import safe_filename, utc_ms
@@ -23,7 +28,20 @@ class FakeContextClient:
         return [
             {
                 "tradeId": trade["tradeId"],
-                "marketData": {"BTCUSDT": {"15m": {"during": []}}},
+                "marketData": {
+                    "BTCUSDT": {
+                        "15m": {
+                            "queryRange": {
+                                "startTime": 1794180000000,
+                                "endTime": 1794198000000,
+                                "source": "requested",
+                            },
+                            "during": [],
+                            "entryEventCandle": {"open_time": 1794183300000},
+                            "exitEventCandle": {"open_time": 1794194100000},
+                        }
+                    }
+                },
                 "dataQuality": [],
             }
             for trade in trades
@@ -59,15 +77,31 @@ def config() -> dict:
     }
 
 
-def test_batches_are_split_and_each_trade_gets_a_cache_file(tmp_path):
+def test_batches_are_split_and_event_candles_survive_cache_roundtrip(tmp_path):
     client = FakeContextClient(config())
+    trades = trade_frame(3)
 
-    manifest = fetch_trade_contexts(trade_frame(3), client, tmp_path, batch_size=2)
+    manifest = fetch_trade_contexts(trades, client, tmp_path, batch_size=2)
 
     assert [len(call) for call in client.calls] == [2, 1]
     assert [entry["status"] for entry in manifest] == ["ok", "ok", "ok"]
-    assert (tmp_path / "market" / "1.json").is_file()
+    cache_file = tmp_path / "market" / "1.json"
+    assert cache_file.is_file()
     assert json.loads((tmp_path / "manifest.json").read_text())[0]["tradeId"] == "1"
+    cached_window = json.loads(cache_file.read_text())["marketData"]["BTCUSDT"]["15m"]
+    assert cached_window["queryRange"] == {
+        "startTime": 1794180000000,
+        "endTime": 1794198000000,
+        "source": "requested",
+    }
+    assert cached_window["entryEventCandle"]["open_time"] == 1794183300000
+    assert cached_window["exitEventCandle"]["open_time"] == 1794194100000
+
+    evidence = build_evidence(trades.iloc[0].to_dict(), tmp_path, manifest[0])
+    evidence_window = evidence["market_data"]["BTCUSDT"]["15m"]
+    assert evidence_window["queryRange"]["source"] == "requested"
+    assert evidence_window["entryEventCandle"]["open_time"] == 1794183300000
+    assert evidence_window["exitEventCandle"]["open_time"] == 1794194100000
 
 
 def test_batch_error_is_recorded_in_manifest(tmp_path):
@@ -85,7 +119,15 @@ def test_evidence_merges_market_data_manifest_and_okr_warning(tmp_path):
     market_dir.mkdir()
     cached = {
         "tradeId": "1001",
-        "marketData": {"BTCUSDT": {"15m": {"entrySnapshot": {"ema20": 100}}}},
+        "marketData": {
+            "BTCUSDT": {
+                "15m": {
+                    "entrySnapshot": {"ema20": 100},
+                    "entryEventCandle": {"open_time": 1794183300000, "close": 53.67},
+                    "exitEventCandle": {"open_time": 1794194100000, "close": 56.54},
+                }
+            }
+        },
         "dataQuality": ["during 已截断"],
     }
     (market_dir / "1001.json").write_text(json.dumps(cached), encoding="utf-8")
@@ -101,7 +143,10 @@ def test_evidence_merges_market_data_manifest_and_okr_warning(tmp_path):
     evidence = build_evidence(trade, tmp_path, {"dataQuality": []})
 
     assert evidence["schema_version"] == "2.0"
-    assert evidence["market_data"]["BTCUSDT"]["15m"]["entrySnapshot"]["ema20"] == 100
+    window = evidence["market_data"]["BTCUSDT"]["15m"]
+    assert window["entrySnapshot"]["ema20"] == 100
+    assert window["entryEventCandle"]["open_time"] == 1794183300000
+    assert window["exitEventCandle"]["open_time"] == 1794194100000
     assert "during 已截断" in evidence["data_quality"]
     assert any("OKX" in str(item) for item in evidence["data_quality"])
     assert evidence["trade"]["realized_pnl"] is None
@@ -251,6 +296,40 @@ def test_changed_market_options_invalidates_cache(tmp_path):
     assert len(client.calls) == 1
 
 
+def test_cache_without_query_range_schema_is_refetched(tmp_path):
+    trades = trade_frame(1)
+    fetch_trade_contexts(
+        trades,
+        FakeContextClient(config()),
+        tmp_path,
+        batch_size=2,
+        now_ms=NOW_AFTER_POST_EXIT,
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    row = trades.iloc[0]
+    legacy_request_hash = canonical_hash(
+        {
+            "cacheSchemaVersion": 2,
+            "trade": trade_request(row),
+            "options": build_options(config()),
+        }
+    )
+    manifest[0]["requestHash"] = legacy_request_hash
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    client = FakeContextClient(config())
+
+    fetch_trade_contexts(
+        trades,
+        client,
+        tmp_path,
+        batch_size=2,
+        now_ms=NOW_AFTER_POST_EXIT,
+    )
+
+    assert len(client.calls) == 1
+
+
 def test_tampered_cache_file_is_fetched_again(tmp_path):
     trades = trade_frame(1)
     fetch_trade_contexts(
@@ -305,7 +384,20 @@ class FailSecondBatchClient(FakeContextClient):
         return [
             {
                 "tradeId": trade["tradeId"],
-                "marketData": {"BTCUSDT": {"15m": {"during": []}}},
+                "marketData": {
+                    "BTCUSDT": {
+                        "15m": {
+                            "queryRange": {
+                                "startTime": 1794180000000,
+                                "endTime": 1794198000000,
+                                "source": "requested",
+                            },
+                            "during": [],
+                            "entryEventCandle": {"open_time": 1794183300000},
+                            "exitEventCandle": {"open_time": 1794194100000},
+                        }
+                    }
+                },
                 "dataQuality": [],
             }
             for trade in trades

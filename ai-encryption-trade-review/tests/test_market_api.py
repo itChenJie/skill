@@ -98,7 +98,7 @@ def test_transient_500_is_retried(monkeypatch):
     assert session.calls[1]["json"] == {"trades": [], "options": {}}
 
 
-def test_context_response_maps_nested_snapshots(monkeypatch):
+def test_context_response_maps_nested_snapshots_and_event_candles(monkeypatch):
     session = FakeSession(
         [
             FakeResponse(
@@ -116,7 +116,17 @@ def test_context_response_maps_nested_snapshots(monkeypatch):
                                                 "openTime": 1,
                                                 "closeTime": 2,
                                                 "ema120": 99.0,
-                                            }
+                                            },
+                                            "entryEventCandle": {
+                                                "openTime": 3,
+                                                "closeTime": 4,
+                                                "close": "101.2",
+                                            },
+                                            "exitEventCandle": {
+                                                "openTime": 5,
+                                                "closeTime": 6,
+                                                "close": "103.4",
+                                            },
                                         }
                                     }
                                 },
@@ -130,9 +140,13 @@ def test_context_response_maps_nested_snapshots(monkeypatch):
     client = make_client(session, monkeypatch)
 
     rows = client.get_trade_context([], {})
-    snapshot = rows[0]["marketData"]["BTCUSDT"]["15m"]["entrySnapshot"]
-    assert snapshot["open_time"] == 1
-    assert snapshot["ema120"] == 99.0
+    window = rows[0]["marketData"]["BTCUSDT"]["15m"]
+    assert window["entrySnapshot"]["open_time"] == 1
+    assert window["entrySnapshot"]["ema120"] == 99.0
+    assert window["entryEventCandle"]["open_time"] == 3
+    assert window["entryEventCandle"]["close"] == "101.2"
+    assert window["exitEventCandle"]["open_time"] == 5
+    assert window["exitEventCandle"]["close_time"] == 6
 
 
 def test_load_local_env_reads_quoted_value_and_preserves_process_environment(

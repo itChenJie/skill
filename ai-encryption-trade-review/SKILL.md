@@ -57,7 +57,7 @@ data/output/batches/<batchId>/
 ├── batch.json          # runKey、batch、分页统计、reviewId ↔ trade_id
 ├── trades.csv          # 服务端 exportHeaders/exportValues 原样写入的 14 列
 ├── cache/              # 行情 manifest、checkpoint 与 market/<trade_id>.json
-├── evidence/           # 完整证据 JSON；digests/ 为模型摘要
+├── evidence/           # 本地完整证据 JSON（AI/digest/下钻）；digests/ 为模型摘要
 ├── research/           # plan、资产身份 profile、共享研究任务笔记
 ├── reports/            # 逐笔 <trade_id>.md
 ├── trades.normalized.csv
@@ -120,9 +120,9 @@ python scripts/generate_report.py \
   --output-dir data/output/batches/<batchId>/evidence
 ```
 
-This only merges normalized trade facts, server market windows, and warnings. It does not calculate indicators or select event-time snapshots. EMA20/EMA120, slopes, candle patterns, `entrySnapshot`, `exitSnapshot`, `preEntry`, `during`, and `postExit` come from trading-monitor. They remain in full `evidence/<trade_id>.json` under `market_data.<SYMBOL>.<interval>` for audit and upload.
+This only merges normalized trade facts, server market windows, and warnings. It does not calculate indicators or select event-time snapshots. EMA20/EMA120, slopes, candle patterns, `entrySnapshot`, `exitSnapshot`, `entryEventCandle`, `exitEventCandle`, `preEntry`, `during`, and `postExit` come from trading-monitor. They remain in full local `evidence/<trade_id>.json` under `market_data.<SYMBOL>.<interval>` for AI analysis, digest rendering, audit, and drilldown. Publishing does not send those full OHLC windows: it uploads a compact projection with timestamp-only `windowBoundaries`. The two event-candle fields are chart/audit-only: they may contain post-event price action and must not enter lookahead-safe AI reasoning windows.
 
-The command also writes `evidence/digests/<trade_id>.md`: trade facts, every data-quality warning, entry/exit snapshots, representative candles, extremes, and explicit omission counts. **Start each report from this digest, not the full JSON.** The full evidence remains unchanged and must still be uploaded. When a specific omitted range matters, drill into only that window:
+The command also writes `evidence/digests/<trade_id>.md`: trade facts, every data-quality warning, entry/exit snapshots, representative candles, extremes, and explicit omission counts. **Start each report from this digest, not the full JSON.** The full local evidence remains byte-for-byte unchanged for AI/digest/drilldown; only a compact copy without full OHLC windows is uploaded. When a specific omitted range matters, drill into only that window:
 
 ```bash
 python scripts/evidence_digest.py \
@@ -210,7 +210,7 @@ Or publish every trade that already has a local report:
 python scripts/review_batch.py publish --batch-id <batchId> --all
 ```
 
-`--all` continues after individual failures and exits non-zero if any upload fails. Repeating `publish` is safe: it sends the current Markdown and evidence with PUT. Evidence must be a JSON object and `evidence.trade.trade_id` must exactly match the exported primary key in `batch.json`; otherwise the upload is rejected. Fix the mismatch rather than changing the ID to make validation pass.
+`--all` continues after individual failures and exits non-zero if any upload fails. Repeating `publish` is safe: it sends the current Markdown and a deterministic compact evidence copy with PUT. The publisher hashes the exact local full-evidence file bytes, records that digest in `evidenceCompaction.originalEvidenceSha256`, preserves metadata/query ranges/warnings and unknown fields, and replaces the seven candle windows with counts and open-time boundaries. It never rewrites the local full JSON. Evidence must be a JSON object and `evidence.trade.trade_id` must exactly match the exported primary key in `batch.json`; otherwise the upload is rejected. Fix the mismatch rather than changing the ID to make validation pass.
 
 If the AI review itself cannot be completed because required facts or evidence are unusable, record a failure instead of inventing a report:
 

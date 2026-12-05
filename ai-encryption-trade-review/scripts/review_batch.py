@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
+from evidence_projection import project_evidence
 from market_api import MarketApiClient, MarketApiError, load_config
 from parse_trades import normalize_header
 from review_errors import ReviewBatchError
@@ -23,7 +24,7 @@ from review_scope import (
     resolve_review_scope,
     review_config_from_create_request,
 )
-from trade_review_utils import safe_filename
+from trade_review_utils import safe_filename, sha256_file
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_ROOT = SKILL_DIR / "data" / "output" / "batches"
@@ -569,7 +570,10 @@ def publish_one(
     """Publish one existing report and return its review ID."""
     review_id = required_text(item.get("reviewId"), "reviewId")
     report_markdown, evidence = load_report_and_evidence(batch_dir, item)
-    client.publish_ai(batch_id, review_id, report_markdown, evidence)
+    trade_id = required_text(item.get("trade_id"), "trade_id")
+    original_evidence_sha256 = sha256_file(evidence_path(batch_dir, trade_id))
+    compact_evidence = project_evidence(evidence, original_evidence_sha256)
+    client.publish_ai(batch_id, review_id, report_markdown, compact_evidence)
     return review_id
 
 

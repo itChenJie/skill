@@ -150,7 +150,7 @@ data/output/batches/<batchId>/
 ├── trades.normalized.csv   # parse_trades.py 后生成
 ├── cache/                  # manifest checkpoint + market JSON
 ├── evidence/
-│   ├── <trade_id>.json     # 完整证据，审计/上传用
+│   ├── <trade_id>.json     # 完整证据，供本地 AI/digest/下钻；上传时生成紧凑副本
 │   └── digests/<trade_id>.md
 ├── research/
 │   ├── plan.json / plan.md
@@ -202,7 +202,7 @@ python scripts/research_plan.py \
   --output-dir data/output/batches/<batchId>/research
 ```
 
-行情缓存只有在请求参数一致、响应 SHA-256 校验通过且 post-exit/高周期收尾窗口完整时才复用。最近平仓、配置变化、文件被修改或上次未完成的交易会重新请求；中断后重跑同一命令即可从 manifest checkpoint 继续。需要强制绕过本地缓存时，为 `fetch_klines.py` 加 `--refresh`。行情请求存在 `error` 时命令返回非零；`validation_failed` 是交易行校验失败，不与网络错误混为一谈。
+行情缓存只有在请求参数一致、缓存结构版本一致、响应 SHA-256 校验通过且 post-exit/高周期收尾窗口完整时才复用。最近平仓、配置变化、缓存结构升级、文件被修改或上次未完成的交易会重新请求；中断后重跑同一命令即可从 manifest checkpoint 继续。当前 v3 会重新获取缺少每笔交易精确 `queryRange` 的 v2 缓存；v2 曾补充开平仓事件所在 K 线。需要强制绕过本地缓存时，为 `fetch_klines.py` 加 `--refresh`。行情请求存在 `error` 时命令返回非零；`validation_failed` 是交易行校验失败，不与网络错误混为一谈。
 
 `generate_report.py` 同时生成完整 evidence 和 `evidence/digests/<trade_id>.md`。写报告时先读 digest；它保留全部数据质量警告、开平仓快照、近期 K 线、持仓极值和省略数量，但不会把数百 KB 的完整 JSON 送入模型。需要查看被省略的窗口时：
 
@@ -216,7 +216,7 @@ python scripts/evidence_digest.py \
   --interval 15m --window preEntry --all
 ```
 
-`--window` 支持 `preEntry`、`during`、`postExit`、`entrySnapshot`、`exitSnapshot`；`--all` 输出该窗口全部 K 线，`--last N` 只看最后 N 根。完整 JSON 不会被裁剪，仍是审计和 `publish` 上传的 evidence。
+`--window` 支持 `preEntry`、`during`、`postExit`、`entrySnapshot`、`exitSnapshot`；`--all` 输出该窗口全部 K 线，`--last N` 只看最后 N 根。本地完整 JSON 不会被裁剪，继续供 AI 分析、digest、审计和下钻使用；`publish` 只上传由它生成的紧凑副本，不上传完整 OHLC 窗口。
 
 研究计划按配置时区的日期生成共享的 `market:<date>` 与 `asset:<SYMBOL>:<date>` 任务，并保留每笔交易自己的开平仓 cutoff。先为每个 symbol 建立/复用 `research/assets/<SYMBOL>.md`，确认它是加密资产、股票、ETF、代币化股票/ETF 还是 `unknown`。同一任务只搜索一轮，结果写入 `research/tasks/<task_id>.md`；完成后在 frontmatter 标记 `status: complete`，重跑计划即可显示可复用状态。
 
@@ -262,8 +262,9 @@ python scripts/review_batch.py publish --batch-id <batchId> --all
 ```
 
 - `--all` 跳过尚未生成报告的条目；某一笔读取、证据校验或 HTTP 发布失败时继续处理其余条目，最终退出码为 1。
-- 重复执行 PUT 是安全的，会重新上传当前报告和证据，便于修订后更新。
-- `evidence/<trade_id>.json` 必须是 JSON object，且 `evidence.trade.trade_id` 必须与导出主键及 `batch.json` 的 `trade_id` 完全一致。
+- 重复执行 PUT 是安全的，会重新上传当前报告和紧凑证据，便于修订后更新。
+- 发布时先计算本地完整 evidence 文件的原始 SHA-256，再上传投影副本：保留 `trade`、`data_quality`、`queryRange`、警告、截断状态、未知字段和其他元数据；七类 K 线窗口替换为仅含数量与开闭时间的 `windowBoundaries`，并写入 `evidenceCompaction`。本地完整 JSON 保持逐字节不变，重复投影和发布结果确定且幂等。
+- `evidence/<trade_id>.json` 必须是 JSON object，且 `evidence.trade.trade_id` 必须与导出主键及 `batch.json` 的 `trade_id` 完全一致；校验针对本地完整 evidence。
 - 如存在多个本地批次，可显式传 `--batch-id`；也可用 `--batch-dir data/output/batches/<batchId>` 直接指定目录。只有一个本地批次时可省略批次参数。
 
 ### 4.5 回写失败
@@ -330,7 +331,7 @@ python scripts/research_plan.py \
 - 15m：开仓前 500 根已收盘 K 线 + 持仓期间 + 平仓后 40 根。
 - 30m/1h/4h：大级别背景；开仓判断只能使用开仓前已收盘 K 线。
 - 服务端额外使用 200 根**请求周期**预热 K 线计算 EMA20/EMA120；高级别周期的预热会换算为对应数量的 15m 基础数据，EMA 仍在聚合后的目标周期序列上计算。
-- `market_data` 按币种、周期嵌套；窗口字段为 `entrySnapshot`、`exitSnapshot`、`preEntry`、`during`、`postExit`、`totalDuringBars`、`duringTruncated`、`cacheStatus` 和 `warnings`。窗口内每根 K 线已按 `response.fields` 转成 `open_time`、`ema20` 等 snake_case 字段。
+- `market_data` 按币种、周期嵌套；窗口字段为 `entrySnapshot`、`exitSnapshot`、`entryEventCandle`、`exitEventCandle`、`preEntry`、`during`、`postExit`、`totalDuringBars`、`duringTruncated`、`cacheStatus` 和 `warnings`。窗口内每根 K 线已按 `response.fields` 转成 `open_time`、`ema20` 等 snake_case 字段。`entryEventCandle`/`exitEventCandle` 是开平仓事件实际所在的 K 线，供审计和图表定位；可能包含事件后的价格行为，不进入 AI 无前视摘要，也不得当作事件发生时已知信息。
 - 事件时刻尚未收盘的 K 线不能用于当时的 EMA/形态判断。`post_exit` 只能用于离场后的结果观察。
 - EMA 和形态只由 trading-monitor 计算；本 Skill 不维护 `calculate_indicators.py`，避免两套口径漂移。
 - 历史接口只返回已收盘 K 线；请求延伸到未收盘区间时会截断并给出警告。

@@ -99,6 +99,20 @@ def test_long_during_window_includes_extremes_and_marks_omissions():
     assert "maxHigh=180" in markdown
 
 
+def test_event_candles_stay_in_full_evidence_and_out_of_ai_digest():
+    evidence = evidence_with(pre_count=20)
+    window = evidence["market_data"]["BTCUSDT"]["15m"]
+    window["entryEventCandle"] = candle(100, 777.77)
+    window["exitEventCandle"] = candle(101, 888.88)
+
+    markdown = render_digest(evidence, primary_interval="15m")
+
+    assert "entryEventCandle" not in markdown
+    assert "exitEventCandle" not in markdown
+    assert "777.77" not in markdown
+    assert "888.88" not in markdown
+
+
 def test_render_window_can_output_all_rows_and_filter_by_interval():
     evidence = evidence_with(pre_count=20)
 
